@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { prompt } from "@oh-my-pi/pi-utils";
 import Handlebars from "handlebars";
@@ -38,6 +39,10 @@ const baseRenderContext: prompt.TemplateContext = {
 	git: baseGitContext,
 	intentField: "_i",
 	intentTracing: true,
+	distillEnabled: false,
+	distillField: "_distill",
+	distillOnErrorField: "_distill_on_error",
+	distillTemplates: [],
 	iterative: true,
 	maxRetries: 3,
 	modifiedFiles: ["packages/coding-agent/src/config/prompt-templates.ts"],
@@ -162,6 +167,34 @@ describe("system Handlebars prompt templates", () => {
 			tools: baseTools.filter((tool: string) => tool !== "inspect_image"),
 		});
 		expect(withoutInspectImage).not.toContain("### Image inspection");
+	});
+
+	test("system-prompt conditionally renders distill guidance", async () => {
+		await withTempDir(async dir => {
+			const withDistill = await buildSystemPrompt({
+				cwd: dir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: ["read"],
+				distillField: "_distill",
+				distillOnErrorField: "_distill_on_error",
+				distillTemplates: ["Extract only the failing file paths"],
+			});
+			expect(withDistill).toContain("<distill-fields>");
+			expect(withDistill).toContain("_distill");
+			expect(withDistill).toContain("_distill_on_error");
+			expect(withDistill).toContain("Extract only the failing file paths");
+
+			const withoutDistill = await buildSystemPrompt({
+				cwd: dir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: ["read"],
+			});
+			expect(withoutDistill).not.toContain("<distill-fields>");
+		});
 	});
 
 	test("system-prompt renders MCP discovery hint when enabled", async () => {

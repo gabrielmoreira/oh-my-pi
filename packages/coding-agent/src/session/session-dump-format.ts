@@ -2,7 +2,7 @@
  * Plain-text / markdown session formatting (same shape as /dump clipboard export).
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { INTENT_FIELD } from "@oh-my-pi/pi-agent-core";
+import { DISTILL_FIELD, DISTILL_ON_ERROR_FIELD, INTENT_FIELD } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import {
 	type BashExecutionMessage,
@@ -51,7 +51,7 @@ function stripTypeBoxFields(obj: unknown): unknown {
 function formatArgsAsXml(args: Record<string, unknown>, indent = "\t"): string {
 	const parts: string[] = [];
 	for (const [key, value] of Object.entries(args)) {
-		if (key === INTENT_FIELD) continue;
+		if (key === INTENT_FIELD || key === DISTILL_FIELD || key === DISTILL_ON_ERROR_FIELD) continue;
 		const text = typeof value === "string" ? value : JSON.stringify(value);
 		parts.push(`${indent}<parameter name="${key}">${text}</parameter>`);
 	}

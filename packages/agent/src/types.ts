@@ -12,6 +12,7 @@ import type {
 	Tool,
 	ToolChoice,
 	ToolResultMessage,
+	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { Static, TSchema } from "@sinclair/typebox";
 
@@ -135,6 +136,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	intentTracing?: boolean;
 
 	/**
+	 * Optional tool-output distillation pass.
+	 * When configured, the harness injects `_distill` fields into tool schemas and may replace raw
+	 * tool output with distilled text before writing the result into context.
+	 */
+	distill?: DistillConfig;
+
+	/**
 	 * Inspect assistant streaming events before they are published to the outer agent event stream.
 	 * Callers may abort synchronously to stop consuming buffered provider events.
 	 */
@@ -145,6 +153,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * When set and returns a value, overrides the static `toolChoice`.
 	 */
 	getToolChoice?: () => ToolChoice | undefined;
+}
+
+export interface DistillConfig {
+	model: Model;
+	minLength?: number;
+	errorPrompt?: string;
+	maxTokens?: number;
 }
 
 export interface ToolCallContext {
@@ -289,4 +304,12 @@ export type AgentEvent =
 	// Tool execution lifecycle
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any; intent?: string }
 	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
-	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError?: boolean };
+	| {
+			type: "tool_execution_end";
+			toolCallId: string;
+			toolName: string;
+			result: any;
+			rawContent?: AgentToolResult["content"];
+			distillUsage?: Usage;
+			isError?: boolean;
+	  };

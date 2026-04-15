@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `distill` model role, `distill.*` settings, and system-prompt guidance so the agent can request per-tool-call output distillation before verbose tool results enter the main session context
+
+### Changed
+
+- Changed tool execution rendering to support `distill.display` modes (`raw`, `distilled`, `both`) and to hide distill-only harness arguments from user-facing tool argument displays and session dumps
+
+
 ## [14.1.1] - 2026-04-14
 
 ### Breaking Changes

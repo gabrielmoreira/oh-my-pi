@@ -1353,6 +1353,62 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"distill.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Tool Output Distillation",
+			description: "Allow the agent to distill verbose tool output before it enters the main session context",
+		},
+	},
+
+	"distill.display": {
+		type: "enum",
+		values: ["raw", "distilled", "both"] as const,
+		default: "distilled",
+		ui: {
+			tab: "tools",
+			label: "Distill Display Mode",
+			description: "Choose whether the TUI shows raw tool output, distilled output, or both",
+			submenu: true,
+		},
+	},
+
+	"distill.minLength": {
+		type: "number",
+		default: 0,
+		ui: {
+			tab: "tools",
+			label: "Distill Minimum Output Length",
+			description: "Minimum raw output size in characters before distillation runs (0 = always eligible)",
+			submenu: true,
+		},
+	},
+
+	"distill.errorPrompt": {
+		type: "string",
+		default: "Summarize this error: what failed, why, and any relevant context.",
+		ui: {
+			tab: "tools",
+			label: "Distill Error Prompt",
+			description: "Fallback prompt when _distill_on_error is true and the tool call did not include _distill",
+			submenu: true,
+		},
+	},
+
+	"distill.templates": {
+		type: "array",
+		default: [] as string[],
+		ui: {
+			tab: "tools",
+			label: "Distill Prompt Templates",
+			description:
+				"Example distill prompts injected into the system prompt to teach the agent effective compression patterns",
+			submenu: true,
+		},
+	},
+
 	"tools.maxTimeout": {
 		type: "number",
 		default: 0,

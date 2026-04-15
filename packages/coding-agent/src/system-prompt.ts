@@ -424,6 +424,12 @@ export interface BuildSystemPromptOptions {
 	rules?: Array<{ name: string; description?: string; path: string; globs?: string[] }>;
 	/** Intent field name injected into every tool schema. If set, explains the field in the prompt. */
 	intentField?: string;
+	/** Distill field name injected into tool schemas when tool-output distillation is enabled. */
+	distillField?: string;
+	/** Error-specific distill field name injected into tool schemas when tool-output distillation is enabled. */
+	distillOnErrorField?: string;
+	/** User-configured distill prompt templates shown in the system prompt. */
+	distillTemplates?: string[];
 	/** Whether MCP tool discovery is active for this prompt build. */
 	mcpDiscoveryMode?: boolean;
 	/** Discoverable MCP server summaries to advertise when discovery mode is active. */
@@ -455,6 +461,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		rules,
 		alwaysApplyRules,
 		intentField,
+		distillField,
+		distillOnErrorField,
+		distillTemplates = [],
 		mcpDiscoveryMode = false,
 		mcpDiscoveryServerSummaries = [],
 		eagerTasks = false,
@@ -602,6 +611,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		cwd: promptCwd,
 		intentTracing: !!intentField,
 		intentField: intentField ?? "",
+		distillEnabled: !!distillField,
+		distillField: distillField ?? "",
+		distillOnErrorField: distillOnErrorField ?? "",
+		distillTemplates,
 		mcpDiscoveryMode,
 		hasMCPDiscoveryServers: mcpDiscoveryServerSummaries.length > 0,
 		mcpDiscoveryServerSummaries,

@@ -170,6 +170,23 @@ Every tool has a `{{intentField}}` parameter: fill with concise intent in presen
 </intent-field>
 {{/if}}
 
+{{#if distillEnabled}}
+<distill-fields>
+Tools may optionally include a `{{distillField}}` parameter to compress verbose tool output before it enters the main session context.
+The next model turn sees the distilled output, not the raw output.
+Use `{{distillOnErrorField}}: true` to reuse the same distill prompt on error output.
+Use `{{distillOnErrorField}}: "prompt"` to provide a different distill prompt for the error case.
+`{{distillOnErrorField}}` defaults to `false` when omitted.
+{{#if distillTemplates.length}}
+Available distill patterns:
+{{#each distillTemplates}}
+- `{{../distillField}}: "{{this}}"`
+{{/each}}
+{{/if}}
+</distill-fields>
+{{/if}}
+
+
 You **MUST** use the following tools, as effectively as possible, to complete the task:
 {{#if repeatToolDescriptions}}
 <tools>

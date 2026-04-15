@@ -14,6 +14,7 @@ import {
 	type TUI,
 } from "@oh-my-pi/pi-tui";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../config/settings";
 import { computeEditDiff, computeHashlineDiff, computePatchDiff, type DiffError, type DiffResult } from "../../edit";
 import type { Theme } from "../../modes/theme/theme";
 import { theme } from "../../modes/theme/theme";
@@ -54,6 +55,14 @@ function cloneToolArgs<T>(args: T): T {
 	}
 }
 
+function getDistillDisplayMode(): "raw" | "distilled" | "both" {
+	try {
+		return Settings.instance.get("distill.display");
+	} catch {
+		return "distilled";
+	}
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	editFuzzyThreshold?: number;
@@ -70,6 +79,7 @@ export interface ToolExecutionHandle {
 		},
 		isPartial?: boolean,
 		toolCallId?: string,
+		rawContent?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>,
 	): void;
 	setArgsComplete(toolCallId?: string): void;
 	setExpanded(expanded: boolean): void;
@@ -96,6 +106,11 @@ export class ToolExecutionComponent extends Container {
 	#ui: TUI;
 	#cwd: string;
 	#result?: {
+		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+		isError?: boolean;
+		details?: any;
+	};
+	#rawResult?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError?: boolean;
 		details?: any;
@@ -253,8 +268,12 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 		_toolCallId?: string,
+		rawContent?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>,
 	): void {
 		this.#result = result;
+		this.#rawResult = rawContent
+			? { content: rawContent, details: result.details, isError: result.isError }
+			: undefined;
 		this.#isPartial = isPartial;
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
@@ -265,15 +284,62 @@ export class ToolExecutionComponent extends Container {
 		// Convert non-PNG images to PNG for Kitty protocol (async)
 		this.#maybeConvertImagesForKitty();
 	}
+	#getDisplayedResult():
+		| {
+				content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+				details?: any;
+				isError?: boolean;
+		  }
+		| undefined {
+		if (!this.#result) return undefined;
+		return getDistillDisplayMode() === "raw" && this.#rawResult ? this.#rawResult : this.#result;
+	}
+
+	#shouldRenderBothDistillOutputs(): boolean {
+		return getDistillDisplayMode() === "both" && this.#rawResult !== undefined;
+	}
+
+	#formatResultText(
+		result:
+			| {
+					content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+					details?: any;
+					isError?: boolean;
+			  }
+			| undefined,
+	): string {
+		if (!result) return "";
+		const textBlocks = result.content?.filter((c: any) => c.type === "text") || [];
+		const imageBlocks = (result.content?.filter((c: any) => c.type === "image") || []).concat(
+			result.details?.images || [],
+		);
+
+		let output = textBlocks
+			.map((c: any) => sanitizeWithOptionalSixelPassthrough(c.text || "", sanitizeText))
+			.join("\n");
+
+		if (imageBlocks.length > 0 && (!TERMINAL.imageProtocol || !this.#showImages)) {
+			const imageIndicators = imageBlocks
+				.map((img: any) => {
+					const dims = img.data ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
+					return imageFallback(img.mimeType, dims);
+				})
+				.join("\n");
+			output = output ? `${output}\n${imageIndicators}` : imageIndicators;
+		}
+
+		return output;
+	}
 
 	/**
 	 * Get all image blocks from result content and details.images.
 	 * Some tools (like generate_image) store images in details to avoid bloating model context.
 	 */
 	#getAllImageBlocks(): Array<{ data?: string; mimeType?: string }> {
-		if (!this.#result) return [];
-		const contentImages = this.#result.content?.filter((c: any) => c.type === "image") || [];
-		const detailImages = this.#result.details?.images || [];
+		const result = this.#getDisplayedResult();
+		if (!result) return [];
+		const contentImages = result.content?.filter((c: any) => c.type === "image") || [];
+		const detailImages = result.details?.images || [];
 		return [...contentImages, ...detailImages];
 	}
 
@@ -376,7 +442,15 @@ export class ToolExecutionComponent extends Container {
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
 		// Check for custom tool rendering
-		if (this.#tool && (this.#tool.renderCall || this.#tool.renderResult)) {
+		if (this.#shouldRenderBothDistillOutputs() && this.#result) {
+			for (const box of this.#multiFileBoxes) {
+				this.removeChild(box);
+			}
+			this.#multiFileBoxes = [];
+			this.#contentBox.clear();
+			this.#contentText.setCustomBgFn(bgFn);
+			this.#contentText.setText(this.#formatToolExecution());
+		} else if (this.#tool && (this.#tool.renderCall || this.#tool.renderResult)) {
 			const tool = this.#tool;
 			const mergeCallAndResult = Boolean((tool as { mergeCallAndResult?: boolean }).mergeCallAndResult);
 			// Custom tools use Box for flexible component rendering
@@ -411,11 +485,12 @@ export class ToolExecutionComponent extends Container {
 						theme: Theme,
 						args?: unknown,
 					) => Component;
+					const displayedResult = this.#getDisplayedResult();
 					const resultComponent = renderResult(
 						{
-							content: this.#result.content as any,
-							details: this.#result.details,
-							isError: this.#result.isError,
+							content: (displayedResult?.content ?? []) as any,
+							details: displayedResult?.details,
+							isError: displayedResult?.isError,
 						},
 						this.#renderState,
 						theme,
@@ -537,12 +612,12 @@ export class ToolExecutionComponent extends Container {
 						// Build render context for tools that need extra state
 						const renderContext = this.#buildRenderContext();
 						this.#renderState.renderContext = renderContext;
-
+						const displayedResult = this.#getDisplayedResult();
 						const resultComponent = renderer.renderResult(
 							{
-								content: this.#result.content as any,
-								details: this.#result.details,
-								isError: this.#result.isError,
+								content: (displayedResult?.content ?? []) as any,
+								details: displayedResult?.details,
+								isError: displayedResult?.isError,
 							},
 							this.#renderState,
 							theme,
@@ -633,7 +708,6 @@ export class ToolExecutionComponent extends Container {
 			// Bash needs render context even before a result exists. The renderer uses the pending-call args
 			// plus this context to keep the inline command preview visible while tool-call JSON is still streaming.
 			if (this.#result) {
-				// Pass raw output and expanded state - renderer handles width-aware truncation
 				const output = this.#getTextOutput().trimEnd();
 				context.output = output;
 			}
@@ -656,28 +730,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#getTextOutput(): string {
-		if (!this.#result) return "";
-
-		const textBlocks = this.#result.content?.filter((c: any) => c.type === "text") || [];
-		const imageBlocks = this.#getAllImageBlocks();
-
-		let output = textBlocks
-			.map((c: any) => {
-				return sanitizeWithOptionalSixelPassthrough(c.text || "", sanitizeText);
-			})
-			.join("\n");
-
-		if (imageBlocks.length > 0 && (!TERMINAL.imageProtocol || !this.#showImages)) {
-			const imageIndicators = imageBlocks
-				.map((img: any) => {
-					const dims = img.data ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
-					return imageFallback(img.mimeType, dims);
-				})
-				.join("\n");
-			output = output ? `${output}\n${imageIndicators}` : imageIndicators;
-		}
-
-		return output;
+		return this.#formatResultText(this.#getDisplayedResult());
 	}
 
 	/**
@@ -687,6 +740,52 @@ export class ToolExecutionComponent extends Container {
 		const lines: string[] = [];
 		const icon = this.#isPartial ? "pending" : this.#result?.isError ? "error" : "success";
 		lines.push(renderStatusLine({ icon, title: this.#toolLabel }, theme));
+
+		const appendTextOutput = (output: string): void => {
+			if (!output) {
+				lines.push(theme.fg("dim", "(no output)"));
+				return;
+			}
+
+			if (output.startsWith("{") || output.startsWith("[")) {
+				try {
+					const parsed = JSON.parse(output);
+					const maxDepth = this.#expanded ? JSON_TREE_MAX_DEPTH_EXPANDED : JSON_TREE_MAX_DEPTH_COLLAPSED;
+					const maxLines = this.#expanded ? JSON_TREE_MAX_LINES_EXPANDED : JSON_TREE_MAX_LINES_COLLAPSED;
+					const maxScalarLen = this.#expanded ? JSON_TREE_SCALAR_LEN_EXPANDED : JSON_TREE_SCALAR_LEN_COLLAPSED;
+					const tree = renderJsonTreeLines(parsed, theme, maxDepth, maxLines, maxScalarLen);
+
+					if (tree.lines.length > 0) {
+						lines.push(...tree.lines);
+						if (!this.#expanded) {
+							lines.push(formatExpandHint(theme, this.#expanded, true));
+						} else if (tree.truncated) {
+							lines.push(theme.fg("dim", "…"));
+						}
+						return;
+					}
+				} catch {
+					// Fall through to raw output
+				}
+			}
+
+			const outputLines = output.split("\n");
+			const maxOutputLines = this.#expanded ? 12 : 4;
+			const displayLines = outputLines.slice(0, maxOutputLines);
+
+			for (const line of displayLines) {
+				lines.push(theme.fg("toolOutput", truncateToWidth(replaceTabs(line), 80)));
+			}
+
+			if (outputLines.length > maxOutputLines) {
+				const remaining = outputLines.length - maxOutputLines;
+				lines.push(
+					`${theme.fg("dim", `… ${remaining} more lines`)} ${formatExpandHint(theme, this.#expanded, true)}`,
+				);
+			} else if (!this.#expanded) {
+				lines.push(formatExpandHint(theme, this.#expanded, true));
+			}
+		};
 
 		const argsObject = this.#args && typeof this.#args === "object" ? (this.#args as Record<string, unknown>) : null;
 		if (!this.#expanded && argsObject && Object.keys(argsObject).length > 0) {
@@ -719,49 +818,24 @@ export class ToolExecutionComponent extends Container {
 			return lines.join("\n");
 		}
 
-		const textContent = this.#getTextOutput().trimEnd();
-		if (!textContent) {
-			lines.push(theme.fg("dim", "(no output)"));
+		const displayMode = getDistillDisplayMode();
+		if (displayMode !== "raw" && this.#rawResult) {
+			lines.push(theme.fg("dim", "[distilled]"));
+		}
+
+		if (this.#shouldRenderBothDistillOutputs()) {
+			const distilledOutput = this.#formatResultText(this.#result).trimEnd();
+			const rawOutput = this.#formatResultText(this.#rawResult).trimEnd();
+			lines.push("");
+			lines.push(theme.fg("dim", "Distilled output"));
+			appendTextOutput(distilledOutput);
+			lines.push("");
+			lines.push(theme.fg("dim", "Raw output"));
+			appendTextOutput(rawOutput);
 			return lines.join("\n");
 		}
 
-		if (textContent.startsWith("{") || textContent.startsWith("[")) {
-			try {
-				const parsed = JSON.parse(textContent);
-				const maxDepth = this.#expanded ? JSON_TREE_MAX_DEPTH_EXPANDED : JSON_TREE_MAX_DEPTH_COLLAPSED;
-				const maxLines = this.#expanded ? JSON_TREE_MAX_LINES_EXPANDED : JSON_TREE_MAX_LINES_COLLAPSED;
-				const maxScalarLen = this.#expanded ? JSON_TREE_SCALAR_LEN_EXPANDED : JSON_TREE_SCALAR_LEN_COLLAPSED;
-				const tree = renderJsonTreeLines(parsed, theme, maxDepth, maxLines, maxScalarLen);
-
-				if (tree.lines.length > 0) {
-					lines.push(...tree.lines);
-					if (!this.#expanded) {
-						lines.push(formatExpandHint(theme, this.#expanded, true));
-					} else if (tree.truncated) {
-						lines.push(theme.fg("dim", "…"));
-					}
-					return lines.join("\n");
-				}
-			} catch {
-				// Fall through to raw output
-			}
-		}
-
-		const outputLines = textContent.split("\n");
-		const maxOutputLines = this.#expanded ? 12 : 4;
-		const displayLines = outputLines.slice(0, maxOutputLines);
-
-		for (const line of displayLines) {
-			lines.push(theme.fg("toolOutput", truncateToWidth(replaceTabs(line), 80)));
-		}
-
-		if (outputLines.length > maxOutputLines) {
-			const remaining = outputLines.length - maxOutputLines;
-			lines.push(`${theme.fg("dim", `… ${remaining} more lines`)} ${formatExpandHint(theme, this.#expanded, true)}`);
-		} else if (!this.#expanded) {
-			lines.push(formatExpandHint(theme, this.#expanded, true));
-		}
-
+		appendTextOutput(this.#getTextOutput().trimEnd());
 		return lines.join("\n");
 	}
 }

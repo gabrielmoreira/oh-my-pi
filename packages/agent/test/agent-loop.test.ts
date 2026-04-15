@@ -1,5 +1,11 @@
-import { describe, expect, it } from "bun:test";
-import { agentLoop, agentLoopContinue, INTENT_FIELD } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import {
+	agentLoop,
+	agentLoopContinue,
+	DISTILL_FIELD,
+	DISTILL_ON_ERROR_FIELD,
+	INTENT_FIELD,
+} from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -10,6 +16,7 @@ import type {
 	ToolCallContext,
 } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { Type } from "@sinclair/typebox";
 
@@ -70,6 +77,10 @@ function createUserMessage(text: string): UserMessage {
 function identityConverter(messages: AgentMessage[]): Message[] {
 	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
 }
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("agentLoop with AgentMessage", () => {
 	it("should emit events with AgentMessage types", async () => {
@@ -450,6 +461,295 @@ describe("agentLoop with AgentMessage", () => {
 		if (tracedToolCall?.type === "toolCall") {
 			expect(tracedToolCall.intent).toBe("Read one file");
 		}
+	});
+
+	it("injects distill fields and replaces tool results with distilled output", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const executedParams: Record<string, unknown>[] = [];
+		let firstRequestToolSchema: Record<string, unknown> | undefined;
+		const rawOutput = "alpha\nbeta\ngamma";
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				executedParams.push(params as Record<string, unknown>);
+				return {
+					content: [{ type: "text", text: rawOutput }],
+					details: { value: params.value },
+				};
+			},
+		};
+
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "beta" }]));
+
+		const context: AgentContext = {
+			systemPrompt: "",
+			messages: [],
+			tools: [tool],
+		};
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			distill: { model: createModel(), minLength: 0, errorPrompt: "unused" },
+		};
+
+		let callIndex = 0;
+		const streamFn = (_model: Model, llmContext: Context) => {
+			if (callIndex === 0) {
+				firstRequestToolSchema = llmContext.tools?.[0]?.parameters as Record<string, unknown> | undefined;
+			}
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (callIndex === 0) {
+					const message = createAssistantMessage(
+						[
+							{
+								type: "toolCall",
+								id: "tool-1",
+								name: "echo",
+								arguments: { value: "hello", [DISTILL_FIELD]: "Keep only the middle line" },
+							},
+						],
+						"toolUse",
+					);
+					stream.push({ type: "done", reason: "toolUse", message });
+				} else {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				}
+				callIndex++;
+			});
+			return stream;
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+		const toolResult = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		const toolEnd = events.find(
+			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> => event.type === "tool_execution_end",
+		);
+
+		expect(firstRequestToolSchema?.properties).toMatchObject({
+			value: { type: "string" },
+			[DISTILL_FIELD]: { type: "string" },
+			[DISTILL_ON_ERROR_FIELD]: { anyOf: [{ type: "boolean" }, { type: "string" }] },
+		});
+		expect(executedParams).toEqual([{ value: "hello" }]);
+		expect(toolResult?.content).toEqual([{ type: "text", text: "beta" }]);
+		expect(toolEnd?.rawContent).toEqual([{ type: "text", text: rawOutput }]);
+		expect(completeSimpleSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("skips distillation below the minimum output length", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const tool: AgentTool<typeof toolSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "short output" }], details: {} };
+			},
+		};
+
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "distilled" }]));
+
+		const context: AgentContext = { systemPrompt: "", messages: [], tools: [tool] };
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			distill: { model: createModel(), minLength: 100, errorPrompt: "unused" },
+		};
+
+		let callIndex = 0;
+		const streamFn = () => {
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (callIndex === 0) {
+					stream.push({
+						type: "done",
+						reason: "toolUse",
+						message: createAssistantMessage(
+							[
+								{
+									type: "toolCall",
+									id: "tool-1",
+									name: "echo",
+									arguments: { value: "hello", [DISTILL_FIELD]: "Keep only the key fact" },
+								},
+							],
+							"toolUse",
+						),
+					});
+				} else {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				}
+				callIndex++;
+			});
+			return stream;
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+		const toolResult = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		const toolEnd = events.find(
+			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> => event.type === "tool_execution_end",
+		);
+
+		expect(completeSimpleSpy).not.toHaveBeenCalled();
+		expect(toolResult?.content).toEqual([{ type: "text", text: "short output" }]);
+		expect(toolEnd?.rawContent).toBeUndefined();
+	});
+
+	it("does not distill errors unless explicitly requested", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const tool: AgentTool<typeof toolSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute() {
+				throw new Error("boom\nstack line");
+			},
+		};
+
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "distilled error" }]));
+
+		const context: AgentContext = { systemPrompt: "", messages: [], tools: [tool] };
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			distill: { model: createModel(), minLength: 0, errorPrompt: "fallback error prompt" },
+		};
+
+		let callIndex = 0;
+		const streamFn = () => {
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (callIndex === 0) {
+					stream.push({
+						type: "done",
+						reason: "toolUse",
+						message: createAssistantMessage(
+							[
+								{
+									type: "toolCall",
+									id: "tool-1",
+									name: "echo",
+									arguments: { value: "hello", [DISTILL_FIELD]: "Summarize the failure" },
+								},
+							],
+							"toolUse",
+						),
+					});
+				} else {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				}
+				callIndex++;
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
+		for await (const _event of stream) {
+			// consume
+		}
+		const messages = await stream.result();
+		const toolResult = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+
+		expect(completeSimpleSpy).not.toHaveBeenCalled();
+		expect(toolResult?.content).toEqual([{ type: "text", text: "boom\nstack line" }]);
+	});
+
+	it("distills errors with the fallback error prompt when requested", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const tool: AgentTool<typeof toolSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute() {
+				throw new Error("boom\nstack line");
+			},
+		};
+
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "failure only" }]));
+
+		const context: AgentContext = { systemPrompt: "", messages: [], tools: [tool] };
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			distill: { model: createModel(), minLength: 0, errorPrompt: "Extract only the failure cause" },
+		};
+
+		let callIndex = 0;
+		const streamFn = () => {
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (callIndex === 0) {
+					stream.push({
+						type: "done",
+						reason: "toolUse",
+						message: createAssistantMessage(
+							[
+								{
+									type: "toolCall",
+									id: "tool-1",
+									name: "echo",
+									arguments: { value: "hello", [DISTILL_ON_ERROR_FIELD]: true },
+								},
+							],
+							"toolUse",
+						),
+					});
+				} else {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				}
+				callIndex++;
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
+		for await (const _event of stream) {
+			// consume
+		}
+		const messages = await stream.result();
+		const toolResult = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		const userPrompt = completeSimpleSpy.mock.calls[0]?.[1]?.messages[0];
+
+		expect(toolResult?.content).toEqual([{ type: "text", text: "failure only" }]);
+		expect(typeof userPrompt?.content).toBe("string");
+		expect((userPrompt?.content as string | undefined) ?? "").toContain("Extract only the failure cause");
 	});
 
 	it("runs shared tools in parallel and emits completion-ordered results", async () => {

@@ -19,6 +19,11 @@ describe("ModelRegistry", () => {
 		expect(MODEL_ROLES.commit.color).toBe("dim");
 	});
 
+	test("distill role includes a visible badge tag", () => {
+		expect(MODEL_ROLES.distill.tag).toBe("DISTILL");
+		expect(MODEL_ROLES.distill.color).toBe("dim");
+	});
+
 	beforeEach(async () => {
 		_resetSettingsForTest();
 		tempDir = path.join(os.tmpdir(), `pi-test-model-registry-${Snowflake.next()}`);
@@ -32,7 +37,11 @@ describe("ModelRegistry", () => {
 		_resetSettingsForTest();
 		authStorage.close();
 		if (tempDir && fs.existsSync(tempDir)) {
-			fs.rmSync(tempDir, { recursive: true });
+			try {
+				fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+			} catch {
+				// Windows can keep sqlite handles open briefly after close in test teardown.
+			}
 		}
 	});
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added optional tool-output distillation support to the agent loop, including `_distill` and `_distill_on_error` schema injection, raw-output preservation on `tool_execution_end` events, and a distill config on `AgentOptions`/`AgentLoopConfig`
+
+
 ## [14.0.1] - 2026-04-08
 ### Added
 

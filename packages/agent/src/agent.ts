@@ -29,6 +29,7 @@ import type {
 	AgentState,
 	AgentTool,
 	AgentToolContext,
+	DistillConfig,
 	StreamFn,
 	ToolCallContext,
 } from "./types";
@@ -176,6 +177,9 @@ export interface AgentOptions {
 
 	/** Enable intent tracing schema injection/stripping in the harness. */
 	intentTracing?: boolean;
+	/** Optional tool-output distillation pass. */
+	distill?: DistillConfig;
+
 	/** Dynamic tool choice override, resolved per LLM call. */
 	getToolChoice?: () => ToolChoice | undefined;
 
@@ -242,6 +246,8 @@ export class Agent {
 	#preferWebsockets?: boolean;
 	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
 	#intentTracing: boolean;
+	#distill?: DistillConfig;
+
 	#getToolChoice?: () => ToolChoice | undefined;
 	#onPayload?: SimpleStreamOptions["onPayload"];
 	#onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
@@ -280,6 +286,7 @@ export class Agent {
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
 		this.#intentTracing = opts.intentTracing === true;
+		this.#distill = opts.distill;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onAssistantMessageEvent = opts.onAssistantMessageEvent;
 	}
@@ -775,6 +782,7 @@ export class Agent {
 			cursorOnToolResult,
 			transformToolCallArguments: this.#transformToolCallArguments,
 			intentTracing: this.#intentTracing,
+			distill: this.#distill,
 			onAssistantMessageEvent: this.#onAssistantMessageEvent,
 			getToolChoice,
 			getSteeringMessages: async () => {

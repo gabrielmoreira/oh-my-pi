@@ -368,7 +368,12 @@ export class EventController {
 			if (this.#inlineReadToolImages(event.toolCallId, event.result)) {
 				const component = this.ctx.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.result, isError: event.isError }, false, event.toolCallId);
+					component.updateResult(
+						{ ...event.result, isError: event.isError },
+						false,
+						event.toolCallId,
+						event.rawContent,
+					);
 					this.ctx.pendingTools.delete(event.toolCallId);
 				}
 				const asyncState = (event.result.details as { async?: { state?: string } } | undefined)?.async?.state;
@@ -392,7 +397,12 @@ export class EventController {
 				}
 				const asyncState = (event.result.details as { async?: { state?: string } } | undefined)?.async?.state;
 				const isBackgroundRunning = asyncState === "running";
-				component.updateResult({ ...event.result, isError: event.isError }, isBackgroundRunning, event.toolCallId);
+				component.updateResult(
+					{ ...event.result, isError: event.isError },
+					isBackgroundRunning,
+					event.toolCallId,
+					event.rawContent,
+				);
 				if (isBackgroundRunning) {
 					this.#backgroundToolCallIds.add(event.toolCallId);
 				} else {
@@ -407,7 +417,12 @@ export class EventController {
 			if (component) {
 				const asyncState = (event.result.details as { async?: { state?: string } } | undefined)?.async?.state;
 				const isBackgroundRunning = asyncState === "running";
-				component.updateResult({ ...event.result, isError: event.isError }, isBackgroundRunning, event.toolCallId);
+				component.updateResult(
+					{ ...event.result, isError: event.isError },
+					isBackgroundRunning,
+					event.toolCallId,
+					event.rawContent,
+				);
 				if (isBackgroundRunning) {
 					this.#backgroundToolCallIds.add(event.toolCallId);
 				} else {

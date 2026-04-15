@@ -5,12 +5,18 @@
 import {
 	type AssistantMessage,
 	type Context,
+	completeSimple,
 	EventStream,
 	streamSimple,
 	type ToolResultMessage,
+	type Usage,
 	validateToolArguments,
 } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-natives";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
+import distillErrorPromptTemplate from "./prompts/distill-error.md" with { type: "text" };
+import distillSystemPromptTemplate from "./prompts/distill-system.md" with { type: "text" };
+import distillUserPromptTemplate from "./prompts/distill-user.md" with { type: "text" };
 import type {
 	AgentContext,
 	AgentEvent,
@@ -125,8 +131,18 @@ function normalizeMessagesForProvider(
 }
 
 export const INTENT_FIELD = "_i";
+export const DISTILL_FIELD = "_distill";
+export const DISTILL_ON_ERROR_FIELD = "_distill_on_error";
 
-function injectIntentIntoSchema(schema: unknown): unknown {
+const DISTILL_SYSTEM_PROMPT = prompt.render(distillSystemPromptTemplate);
+const DEFAULT_DISTILL_ERROR_PROMPT = prompt.render(distillErrorPromptTemplate);
+
+function injectSchemaProperty(
+	schema: unknown,
+	fieldName: string,
+	fieldSchema: Record<string, unknown>,
+	requiredField: boolean,
+): unknown {
 	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
 	const schemaRecord = schema as Record<string, unknown>;
 	const propertiesValue = schemaRecord.properties;
@@ -138,45 +154,165 @@ function injectIntentIntoSchema(schema: unknown): unknown {
 	const required = Array.isArray(requiredValue)
 		? requiredValue.filter((item): item is string => typeof item === "string")
 		: [];
-	if (INTENT_FIELD in properties) {
-		const { [INTENT_FIELD]: intentProp, ...rest } = properties;
-		const needsReorder = Object.keys(properties)[0] !== INTENT_FIELD;
-		const needsRequired = !required.includes(INTENT_FIELD);
+	if (fieldName in properties) {
+		const { [fieldName]: existingField, ...rest } = properties;
+		const needsReorder = Object.keys(properties)[0] !== fieldName;
+		const needsRequired = requiredField && !required.includes(fieldName);
 		if (!needsReorder && !needsRequired) return schema;
 		return {
 			...schemaRecord,
-			...(needsReorder ? { properties: { [INTENT_FIELD]: intentProp, ...rest } } : {}),
-			...(needsRequired ? { required: [...required, INTENT_FIELD] } : {}),
+			...(needsReorder ? { properties: { [fieldName]: existingField, ...rest } } : {}),
+			...(needsRequired ? { required: [...required, fieldName] } : {}),
 		};
 	}
 	return {
 		...schemaRecord,
 		properties: {
-			[INTENT_FIELD]: {
-				type: "string",
-			},
+			[fieldName]: fieldSchema,
 			...properties,
 		},
-		required: [...required, INTENT_FIELD],
+		...(requiredField ? { required: [...required, fieldName] } : {}),
 	};
 }
 
-function normalizeTools(tools: Context["tools"], injectIntent: boolean): Context["tools"] {
-	return tools?.map(tool => ({
-		...tool,
-		description: tool.description || "",
-		...(injectIntent && { parameters: injectIntentIntoSchema(tool.parameters) as typeof tool.parameters }),
-	}));
+function injectIntentIntoSchema(schema: unknown): unknown {
+	return injectSchemaProperty(schema, INTENT_FIELD, { type: "string" }, true);
+}
+
+function injectDistillIntoSchema(schema: unknown): unknown {
+	const withErrorField = injectSchemaProperty(
+		schema,
+		DISTILL_ON_ERROR_FIELD,
+		{ anyOf: [{ type: "boolean" }, { type: "string" }] },
+		false,
+	);
+	return injectSchemaProperty(withErrorField, DISTILL_FIELD, { type: "string" }, false);
+}
+
+function normalizeTools(tools: Context["tools"], injectIntent: boolean, injectDistill: boolean): Context["tools"] {
+	return tools?.map(tool => {
+		let parameters = tool.parameters as typeof tool.parameters;
+		if (injectDistill) {
+			parameters = injectDistillIntoSchema(parameters) as typeof tool.parameters;
+		}
+		if (injectIntent) {
+			parameters = injectIntentIntoSchema(parameters) as typeof tool.parameters;
+		}
+		return {
+			...tool,
+			description: tool.description || "",
+			parameters,
+		};
+	});
+}
+
+function normalizePromptValue(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function extractIntent(args: Record<string, unknown>): { intent?: string; strippedArgs: Record<string, unknown> } {
-	const intent = args[INTENT_FIELD];
-	if (typeof intent !== "string") {
-		return { strippedArgs: args };
-	}
 	const { [INTENT_FIELD]: _ignored, ...strippedArgs } = args;
-	const trimmed = intent.trim();
-	return { intent: trimmed.length > 0 ? trimmed : undefined, strippedArgs };
+	return { intent: normalizePromptValue(args[INTENT_FIELD]), strippedArgs };
+}
+
+function extractDistillArgs(args: Record<string, unknown>): {
+	distillPrompt?: string;
+	distillOnError?: boolean | string;
+	strippedArgs: Record<string, unknown>;
+} {
+	const { [DISTILL_FIELD]: _ignoredDistill, [DISTILL_ON_ERROR_FIELD]: _ignoredOnError, ...strippedArgs } = args;
+	const distillOnErrorValue = args[DISTILL_ON_ERROR_FIELD];
+	let distillOnError: boolean | string | undefined;
+	if (typeof distillOnErrorValue === "boolean") {
+		distillOnError = distillOnErrorValue;
+	} else if (typeof distillOnErrorValue === "string") {
+		distillOnError = normalizePromptValue(distillOnErrorValue);
+	}
+	return {
+		distillPrompt: normalizePromptValue(args[DISTILL_FIELD]),
+		distillOnError,
+		strippedArgs,
+	};
+}
+
+function resolveDistillPrompt(
+	isError: boolean,
+	distillPrompt: string | undefined,
+	distillOnError: boolean | string | undefined,
+	errorPrompt: string | undefined,
+): string | undefined {
+	if (!isError) return distillPrompt;
+	if (distillOnError === true)
+		return distillPrompt ?? normalizePromptValue(errorPrompt) ?? DEFAULT_DISTILL_ERROR_PROMPT;
+	if (typeof distillOnError === "string") return distillOnError;
+	return undefined;
+}
+
+function collectTextContent(content: AgentToolResult["content"]): string | undefined {
+	const textBlocks = content.flatMap(block => (block.type === "text" ? [block.text] : []));
+	if (textBlocks.length === 0) return undefined;
+	const text = textBlocks.join("\n\n").trim();
+	return text.length > 0 ? text : undefined;
+}
+
+function replaceTextContent(content: AgentToolResult["content"], text: string): AgentToolResult["content"] {
+	let inserted = false;
+	const replaced: AgentToolResult["content"] = [];
+	for (const block of content) {
+		if (block.type !== "text") {
+			replaced.push(block);
+			continue;
+		}
+		if (inserted) continue;
+		inserted = true;
+		replaced.push({ type: "text", text });
+	}
+	return inserted ? replaced : [{ type: "text", text }, ...content];
+}
+
+async function distillToolResult(
+	toolName: string,
+	result: AgentToolResult<any>,
+	isError: boolean,
+	distillPrompt: string,
+	config: NonNullable<AgentLoopConfig["distill"]>,
+	signal: AbortSignal | undefined,
+	getApiKey?: AgentLoopConfig["getApiKey"],
+): Promise<{ content: AgentToolResult["content"]; rawContent: AgentToolResult["content"]; usage: Usage } | undefined> {
+	const rawText = collectTextContent(result.content);
+	if (!rawText) return undefined;
+	if (rawText.length < (config.minLength ?? 0)) return undefined;
+	const apiKey = getApiKey ? await getApiKey(config.model.provider) : undefined;
+	const userMessage = prompt.render(distillUserPromptTemplate, {
+		toolName,
+		isError,
+		instruction: distillPrompt,
+		rawOutput: rawText,
+	});
+	const distilled = await completeSimple(
+		config.model,
+		{
+			systemPrompt: DISTILL_SYSTEM_PROMPT,
+			messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+		},
+		{
+			signal,
+			...(typeof apiKey === "string" ? { apiKey } : {}),
+			...(typeof config.maxTokens === "number" ? { maxTokens: config.maxTokens } : {}),
+		},
+	);
+	const distilledText = distilled.content
+		.flatMap(block => (block.type === "text" ? [block.text] : []))
+		.join("\n\n")
+		.trim();
+	if (distilledText.length === 0) return undefined;
+	return {
+		content: replaceTextContent(result.content, distilledText),
+		rawContent: result.content,
+		usage: distilled.usage,
+	};
 }
 
 /**
@@ -261,6 +397,8 @@ async function runLoop(
 					config.getToolContext,
 					config.transformToolCallArguments,
 					config.intentTracing,
+					config.distill,
+					config.getApiKey,
 				);
 
 				toolResults.push(...executionResult.toolResults);
@@ -318,7 +456,7 @@ async function streamAssistantResponse(
 	const llmContext: Context = {
 		systemPrompt: context.systemPrompt,
 		messages: normalizedMessages,
-		tools: normalizeTools(context.tools, !!config.intentTracing),
+		tools: normalizeTools(context.tools, !!config.intentTracing, !!config.distill),
 	};
 
 	const streamFunction = streamFn || streamSimple;
@@ -437,6 +575,8 @@ async function executeToolCalls(
 	getToolContext?: AgentLoopConfig["getToolContext"],
 	transformToolCallArguments?: AgentLoopConfig["transformToolCallArguments"],
 	intentTracing?: AgentLoopConfig["intentTracing"],
+	distill?: AgentLoopConfig["distill"],
+	getApiKey?: AgentLoopConfig["getApiKey"],
 ): Promise<{ toolResults: ToolResultMessage[]; steeringMessages?: AgentMessage[] }> {
 	type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 	const toolCalls = assistantMessage.content.filter((c): c is ToolCallContent => c.type === "toolCall");
@@ -460,6 +600,8 @@ async function executeToolCalls(
 		result: undefined as AgentToolResult<any> | undefined,
 		isError: false,
 		skipped: false,
+		rawContent: undefined as AgentToolResult["content"] | undefined,
+		distillUsage: undefined as Usage | undefined,
 		toolResultMessage: undefined as ToolResultMessage | undefined,
 		resultEmitted: false,
 	}));
@@ -502,6 +644,8 @@ async function executeToolCalls(
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			result,
+			...(record.rawContent ? { rawContent: record.rawContent } : {}),
+			...(record.distillUsage ? { distillUsage: record.distillUsage } : {}),
 			isError,
 		});
 
@@ -531,9 +675,21 @@ async function executeToolCalls(
 		}
 
 		const { toolCall, tool } = record;
-		let argsForExecution = toolCall.arguments as Record<string, unknown>;
+		const originalArgs = toolCall.arguments as Record<string, unknown>;
+		let argsForExecution = originalArgs;
+		let argsWithoutDistill = originalArgs;
+		let distillPrompt: string | undefined;
+		let distillOnError: boolean | string | undefined;
+		if (distill) {
+			const extracted = extractDistillArgs(originalArgs);
+			argsWithoutDistill = extracted.strippedArgs;
+			distillPrompt = extracted.distillPrompt;
+			distillOnError = extracted.distillOnError;
+			toolCall.arguments = argsWithoutDistill;
+			argsForExecution = argsWithoutDistill;
+		}
 		if (intentTracing) {
-			const { intent, strippedArgs } = extractIntent(toolCall.arguments);
+			const { intent, strippedArgs } = extractIntent(argsWithoutDistill);
 			argsForExecution = strippedArgs;
 			if (intent) {
 				toolCall.intent = intent;
@@ -605,6 +761,32 @@ async function executeToolCalls(
 			record.skipped = true;
 			emitToolResult(record, createSkippedToolResult(), true);
 		} else {
+			const resolvedDistillPrompt = distill
+				? resolveDistillPrompt(isError, distillPrompt, distillOnError, distill.errorPrompt)
+				: undefined;
+			if (distill && resolvedDistillPrompt) {
+				try {
+					const distilled = await distillToolResult(
+						toolCall.name,
+						result,
+						isError,
+						resolvedDistillPrompt,
+						distill,
+						toolSignal,
+						getApiKey,
+					);
+					if (distilled) {
+						record.rawContent = distilled.rawContent;
+						record.distillUsage = distilled.usage;
+						result = { ...result, content: distilled.content };
+					}
+				} catch (error) {
+					logger.warn("Tool result distillation failed; falling back to raw tool output", {
+						toolName: toolCall.name,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			emitToolResult(record, result, isError);
 		}
 

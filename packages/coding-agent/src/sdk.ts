@@ -3,6 +3,8 @@ import {
 	type AgentEvent,
 	type AgentMessage,
 	type AgentTool,
+	DISTILL_FIELD,
+	DISTILL_ON_ERROR_FIELD,
 	INTENT_FIELD,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -1275,6 +1277,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const repeatToolDescriptions = settings.get("repeatToolDescriptions");
 		const eagerTasks = settings.get("task.eager");
 		const intentField = settings.get("tools.intentTracing") || $flag("PI_INTENT_TRACING") ? INTENT_FIELD : undefined;
+		const distillEnabled = settings.get("distill.enabled");
+		const distillModel = distillEnabled
+			? resolveModelRoleValue(settings.getModelRole("distill"), modelRegistry.getAvailable(), {
+					settings,
+					matchPreferences: modelMatchPreferences,
+					modelRegistry,
+				}).model
+			: undefined;
+		if (distillEnabled && !distillModel) {
+			logger.warn(
+				"Distill is enabled but no model is configured for the distill role; disabling distill for this session",
+			);
+		}
+		const distillConfig =
+			distillEnabled && distillModel
+				? {
+						model: distillModel,
+						minLength: settings.get("distill.minLength"),
+						errorPrompt: settings.get("distill.errorPrompt"),
+					}
+				: undefined;
+		const distillTemplates = settings
+			.get("distill.templates")
+			.map(template => template.trim())
+			.filter(Boolean);
+
 		const rebuildSystemPrompt = async (toolNames: string[], tools: Map<string, AgentTool>): Promise<string> => {
 			toolContextStore.setToolNames(toolNames);
 			const discoverableMCPTools = mcpDiscoveryEnabled ? collectDiscoverableMCPTools(tools.values()) : [];
@@ -1317,6 +1345,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				appendSystemPrompt: appendPrompt,
 				repeatToolDescriptions,
 				intentField,
+				distillField: distillConfig ? DISTILL_FIELD : undefined,
+				distillOnErrorField: distillConfig ? DISTILL_ON_ERROR_FIELD : undefined,
+				distillTemplates: distillConfig ? distillTemplates : [],
 				mcpDiscoveryMode: hasDiscoverableMCPTools,
 				mcpDiscoveryServerSummaries: discoverableMCPSummary.servers.map(formatDiscoverableMCPToolServerSummary),
 				eagerTasks,
@@ -1340,6 +1371,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					appendSystemPrompt: appendPrompt,
 					repeatToolDescriptions,
 					intentField,
+					distillField: distillConfig ? DISTILL_FIELD : undefined,
+					distillOnErrorField: distillConfig ? DISTILL_ON_ERROR_FIELD : undefined,
+					distillTemplates: distillConfig ? distillTemplates : [],
 					mcpDiscoveryMode: hasDiscoverableMCPTools,
 					mcpDiscoveryServerSummaries: discoverableMCPSummary.servers.map(formatDiscoverableMCPToolServerSummary),
 					eagerTasks,
@@ -1537,6 +1571,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return result;
 			},
 			intentTracing: !!intentField,
+			distill: distillConfig,
 			getToolChoice: () => session?.nextToolChoice(),
 		});
 
