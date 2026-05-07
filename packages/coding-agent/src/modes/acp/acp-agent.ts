@@ -267,13 +267,17 @@ export class AcpAgent implements Agent {
 		return response;
 	}
 
-	async unstable_closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) {
 			return {};
 		}
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
+	}
+
+	async unstable_closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+		return await this.closeSession(params);
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -843,6 +847,15 @@ export class AcpAgent implements Agent {
 				name: command.name,
 				description: command.description,
 			});
+		}
+
+		if (session.settings.get("skills.enableSkillCommands")) {
+			for (const skill of session.skills) {
+				appendCommand({
+					name: `skill:${skill.name}`,
+					description: skill.description,
+				});
+			}
 		}
 
 		return commands;

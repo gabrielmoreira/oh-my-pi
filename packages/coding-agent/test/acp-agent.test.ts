@@ -74,6 +74,8 @@ class FakeAgentSession {
 	queuedMessageCount = 0;
 	systemPrompt = "system";
 	disposed = false;
+	skills = [{ name: "dummy-skill", description: "Proof skill", filePath: "/tmp/dummy-skill/SKILL.md" }];
+	settings = { get: (key: string) => key === "skills.enableSkillCommands" };
 	#listeners = new Set<(event: AgentSessionEvent) => void>();
 
 	constructor(
@@ -323,10 +325,40 @@ describe("ACP agent", () => {
 		expect(forked.sessionId).not.toBe(first.sessionId);
 		expect(forkedMessages.some(message => message.role === "user" && message.content === "fork me")).toBe(true);
 
-		await harness.agent.unstable_closeSession({ sessionId: forked.sessionId });
+		await harness.agent.closeSession({ sessionId: forked.sessionId });
 		await expect(harness.agent.setSessionMode({ sessionId: forked.sessionId, modeId: "default" })).rejects.toThrow(
 			"Unsupported ACP session",
 		);
+
+		harness.abortController.abort();
+		await Bun.sleep(0);
+	});
+
+	it("includes skill commands in ACP available commands when enabled", async () => {
+		const harness = await createHarness();
+		const session = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+
+		let availableCommandsUpdate = harness.updates.find(
+			update =>
+				update.sessionId === session.sessionId &&
+				update.update.sessionUpdate === "available_commands_update",
+		);
+
+		for (let i = 0; i < 20 && !availableCommandsUpdate; i++) {
+			await Bun.sleep(10);
+			availableCommandsUpdate = harness.updates.find(
+				update =>
+					update.sessionId === session.sessionId &&
+					update.update.sessionUpdate === "available_commands_update",
+			);
+		}
+
+		const availableCommands =
+			availableCommandsUpdate?.update.sessionUpdate === "available_commands_update"
+				? availableCommandsUpdate.update.availableCommands
+				: [];
+
+		expect(availableCommands.some(command => command.name === "skill:dummy-skill")).toBe(true);
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
